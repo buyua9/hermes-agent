@@ -59,8 +59,8 @@ def settle_tool_sources(agent) -> None:
     if lacks:
         agent._mcp_left_out = frozenset(lacks)
         # Said when the first turn starts: nothing can show it while the agent is being built.
-        agent._mcp_left_out_notice = (f"No answer yet from MCP servers: {', '.join(lacks)}. This chat starts without "
-                                      "their tools; a new chat or /reload mcp adds them.")
+        agent._mcp_left_out_notice = (f"No answer from MCP server {', '.join(lacks)}: this chat starts without its "
+                                      "tools. /reload mcp or a new chat adds them.")
 
 
 def _def_name(tool_def: dict) -> str:
