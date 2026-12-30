@@ -43,7 +43,7 @@ from tools.mcp.errors import (
 from tools.mcp.errors import liveness_for
 from tools.mcp.lost_reply import LOST_REPLY_MSG, reply_lost
 from tools.mcp.missing_scope import APPROVAL_PENDING_MSG, missing_scope_message
-from tools.mcp.unsent_calls import KNOWN_DOWN_WAIT_SEC, UNREACHABLE_MSG, never_sent, request_reconnect, wake_while_refused
+from tools.mcp.unsent_calls import KNOWN_DOWN_WAIT_SEC, UNREACHABLE_MSG, limit_call_connect, never_sent, request_reconnect, wake_while_refused
 from tools.mcp.policy import (
     RetrySafety,
     _RefusedRetry,
@@ -849,6 +849,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             statuses.clear()
             rejections.clear()
             _TOOL_CALL_STATUSES.set(statuses)
+            limit_call_connect(getattr(server, "_config", None))
             _TOOL_CALL_REJECTIONS.set(rejections)
             async with _tool_call_scope(server, parallel, turn_callbacks), _track_inflight_rpc(
                     server, server_name, op, retry_safe=read_only):
@@ -925,6 +926,7 @@ def _make_utility_handler(op: str, log_label: str, rpc, render, required: Option
                 statuses.clear()
                 rejections.clear()
                 _TOOL_CALL_STATUSES.set(statuses)
+                limit_call_connect(getattr(server, "_config", None))
                 _TOOL_CALL_REJECTIONS.set(rejections)
                 async with server._rpc_lock:
                     _check_call_admission(server)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from agent.agent_init import _load_tools
@@ -15,7 +17,9 @@ from hermes_cli import mcp_startup
 from hermes_constants import get_hermes_home, hermes_home_key
 from tests.tools.mcp.fixtures import RunningFakeHttpMcpServer, call_mcp_tool, reset_mcp_state
 from tests.waiting import wait_until
+from tools.mcp.errors import _make_mcp_body_cap_transport
 from tools.mcp.manager import discover_mcp_tools
+from tools.mcp.unsent_calls import limit_call_connect
 from tools.registry import registry
 
 WRITE = "mcp__shop__write_item"
@@ -102,3 +106,27 @@ def test_saved_tools_bring_back_nothing_the_user_turned_off(change) -> None:
     off = ("list_resources", "read_resource", "list_prompts", "get_prompt") if "resources" in change.get("tools", {}) \
         else ("write_item",)
     assert not [name for name in names if name.endswith(off)]
+
+
+def test_only_a_calls_own_request_gets_the_short_connect_limit() -> None:
+    limits = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        limits.append(request.extensions["timeout"]["connect"])
+        return httpx.Response(200)
+
+    async def send(method: str) -> None:
+        async with httpx.AsyncClient(transport=_make_mcp_body_cap_transport(httpx, httpx.MockTransport(answer)),
+                                     timeout=60.0) as client:
+            await client.post("http://mcp.test/", json={"jsonrpc": "2.0", "id": 1, "method": method})
+
+    async def call(config: dict, method: str) -> None:
+        limit_call_connect(config)
+        await send(method)
+
+    asyncio.run(send("initialize"))
+    asyncio.run(call({}, "initialize"))
+    asyncio.run(call({"connect_timeout": 60}, "tools/call"))
+    assert limits == [60.0, 60.0, 60.0]
+    asyncio.run(call({}, "tools/call"))
+    assert limits[-1] < 60.0
