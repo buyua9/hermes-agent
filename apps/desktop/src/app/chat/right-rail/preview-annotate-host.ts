@@ -202,6 +202,11 @@ async function tryGuest(execute: PreviewAnnotateGuest['executeJavaScript'], code
   }
 }
 
+// Chromium now and then refuses a picture of a page it is just drawing
+// ("UnknownVizError"), most of all in a new window. The next one succeeds.
+const CAPTURE_TRIES = 4
+const CAPTURE_AGAIN_MS = 200
+
 export async function captureAnnotateCrop(
   guest: PreviewAnnotateGuest,
   rect: AnnotatePinChrome['rect'],
@@ -222,7 +227,17 @@ export async function captureAnnotateCrop(
           await tryGuest(execute, 'window.__hermesAnnotate ? window.__hermesAnnotate.beginCapture() : null')
           signal.throwIfAborted()
 
-          return await guest.capture!(padRect(rect), signal)
+          for (let left = CAPTURE_TRIES; ; await new Promise(resolve => setTimeout(resolve, CAPTURE_AGAIN_MS))) {
+            signal.throwIfAborted()
+
+            try {
+              return await guest.capture!(padRect(rect), signal)
+            } catch (error) {
+              if (--left === 0) {
+                throw error
+              }
+            }
+          }
         } finally {
           if (!signal.aborted) {
             await tryGuest(execute, cleanup)

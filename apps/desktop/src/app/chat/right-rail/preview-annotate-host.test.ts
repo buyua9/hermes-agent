@@ -79,6 +79,19 @@ describe('preview annotate host', () => {
     })
   })
 
+  it('asks again when the page refuses a picture, and gives up when it keeps refusing', async () => {
+    const png = 'data:image/png;base64,AA=='
+    const refusal = new Error('UnknownVizError')
+    const crop = (capture: () => Promise<string>) =>
+      captureAnnotateCrop(
+        { capture, executeJavaScript: vi.fn(), withActivity: withoutScheduling },
+        { height: 16, width: 40, x: 10, y: 20 }
+      )
+
+    expect(await crop(vi.fn(async () => png).mockRejectedValueOnce(refusal).mockRejectedValueOnce(refusal))).toBe(png)
+    await expect(crop(vi.fn().mockRejectedValue(refusal))).rejects.toThrow('UnknownVizError')
+  })
+
   it('still captures when the overlay cannot be reached', async () => {
     const capture = vi.fn(async () => 'data:image/png;base64,AA==')
 
