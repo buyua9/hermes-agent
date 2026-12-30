@@ -12,13 +12,14 @@ import httpx
 import pytest
 
 from agent.agent_init import _load_tools
-from agent.tool_snapshot import refresh_agent_mcp_tools
+from agent.tool_snapshot import refresh_agent_mcp_tools, restore_agent_tool_prefix, tool_pin_version
 from hermes_cli import mcp_startup
 from hermes_constants import get_hermes_home, hermes_home_key
 from tests.tools.mcp.fixtures import RunningFakeHttpMcpServer, call_mcp_tool, reset_mcp_state
 from tests.waiting import wait_until
 from tools.mcp.errors import _make_mcp_body_cap_transport
 from tools.mcp.manager import discover_mcp_tools
+from tools.mcp.runtime import reconcile_mcp_servers_with_config, shutdown_mcp_servers
 from tools.mcp.unsent_calls import limit_call_connect
 from tools.registry import registry
 
@@ -91,8 +92,32 @@ def test_a_chat_started_without_a_new_server_gets_its_tools_on_reload_only() -> 
         assert WRITE in discover_mcp_tools()
         refresh_agent_mcp_tools(agent, preserve_prefix=True)
         assert agent.tools == []
+        resumed = SimpleNamespace(quiet_mode=True, _emit_status=lambda _text: None, enabled_toolsets=["mcp-shop"])
+        _load_tools(resumed, ["mcp-shop"], None)
+        restore_agent_tool_prefix(resumed, {"version": tool_pin_version(), "tools": [], "mcp_left_out": ["shop"]})
+        assert resumed.tools == []
         refresh_agent_mcp_tools(agent)
         assert WRITE in json.dumps(agent.tools)
+
+
+def test_saved_tools_go_with_their_server_and_when_it_answers() -> None:
+    port = _saved_by_a_first_run()
+    discover_mcp_tools()  # refused: its saved tools stand in
+    assert WRITE in registry.get_tool_names_for_toolset("mcp-shop")
+    with RunningFakeHttpMcpServer(port=port):
+        wait_until(lambda: "written" in str(call_mcp_tool(WRITE, {"item_id": "a"}).get("result")), timeout=40.0,
+                   what="the server to be back")
+        _configure(port, tools={"exclude": ["write_item"]})
+        reconcile_mcp_servers_with_config()
+        names = registry.get_tool_names_for_toolset("mcp-shop")
+        assert WRITE not in names and "mcp__shop__read_item" in names
+    shutdown_mcp_servers()
+    discover_mcp_tools()
+    assert registry.get_tool_names_for_toolset("mcp-shop")
+    (get_hermes_home() / "config.yaml").write_text("{}", encoding="utf-8")
+    shutdown_mcp_servers()  # what /reload mcp does first
+    discover_mcp_tools()
+    assert not registry.get_tool_names_for_toolset("mcp-shop")
 
 
 @pytest.mark.parametrize("change", [{"enabled": False}, {"tools": {"exclude": ["write_item"]}},

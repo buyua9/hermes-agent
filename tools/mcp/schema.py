@@ -523,9 +523,7 @@ def _save_all(data: dict[str, Any]) -> None:
     atomic_json_write(_cache_path(), data, mode=0o600)
 
 
-def get_cached_entry(server_name: str, fingerprint: str, *, expired_ok: bool = False) -> Optional[dict]:
-    """*server_name*'s saved tool list while its config is the one it was listed under. ``expired_ok``: past the
-    server's own ``ttl_ms`` too, for a server that cannot be asked right now."""
+def get_cached_entry(server_name: str, fingerprint: str) -> Optional[dict]:
     with _cache_lock:
         entry = _load_all().get(server_name)
     if not isinstance(entry, dict) or entry.get("fingerprint") != fingerprint:
@@ -537,7 +535,7 @@ def get_cached_entry(server_name: str, fingerprint: str, *, expired_ok: bool = F
         and isinstance(written_at, (int, float))
         and (time.time() - written_at) * 1000.0 >= float(ttl_ms)
     )
-    return None if expired and not expired_ok else entry
+    return None if expired else entry
 
 
 def write_cache_entry(

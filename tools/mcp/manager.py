@@ -26,6 +26,7 @@ from tools.mcp import handlers as _registration
 from tools.mcp import models as _models
 from tools.mcp import runtime as _lifecycle
 from tools.mcp import runtime as _loop
+from tools.mcp import schema as _schema
 from tools.mcp import runtime as _runtime
 from tools.mcp import transport as _config
 from tools.mcp.config_values import configured_args
@@ -50,7 +51,6 @@ from hermes_cli.profile_env import is_process_home
 
 logger = logging.getLogger("tools.mcp.client")
 
-_saved_tools_lock = threading.RLock()  # taken before ``_store.lock``: a stand-in never lands on a live registration
 _SAVED_RETRY_INTERVAL_SEC = 5.0
 _saved_retry_at: dict[_models.ServerKey, float] = {}
 _store = get_runtime_store()
@@ -274,9 +274,12 @@ def has_saved_tools_only(server_name: str) -> bool:
 
 def _register_saved_tools(name: str, config: dict) -> bool:
     """Register *name* from the tool list of its last successful connection. False when it has none saved."""
-    from tools.mcp.schema import config_fingerprint, get_cached_entry  # health: allow PLC0415 -- as the lazy path
-    entry = get_cached_entry(name, config_fingerprint(config), expired_ok=True)
-    return bool(entry and _registration._register_from_cache_sync(name, config, entry))
+    # Past the server's own ``ttl_ms`` too (unlike ``get_cached_entry``): it cannot be asked for a newer list now.
+    with _schema._cache_lock:
+        entry = _schema._load_all().get(name)
+    if not isinstance(entry, dict) or entry.get("fingerprint") != _schema.config_fingerprint(config):
+        return False
+    return bool(_registration._register_from_cache_sync(name, config, entry))
 
 
 def offer_saved_tools() -> list[str]:
@@ -287,29 +290,13 @@ def offer_saved_tools() -> list[str]:
     with _models.profile_registration_scope():
         scope = _models._mcp_registry_scope()
         for name, config in sorted(_config._filter_suspicious_mcp_servers(_enabled_configs()).items()):
-            with _saved_tools_lock:
+            with _registration.saved_tools_lock:
                 with _store.lock:
                     key = _resolve_server_key(name, scope, current=False)
                     answered = (key in _store.servers or key in _store.lazy_configs or key in _store.connect_errors)
                 if not answered and not _register_saved_tools(name, config):
                     without.append(name)
     return without
-
-
-def _settle_saved_tools(server_name: str, key) -> None:
-    """*key* is connected and its live tools are registered: drop the stand-in, and the tools it no longer serves."""
-    with _saved_tools_lock:
-        with _store.lock:
-            _store.lazy_configs.pop(key, None)
-            stale_fingerprint = _store.lazy_fingerprints.pop(key, None)
-            cached_names = _store.lazy_tool_names.pop(key, None) or []
-            live_names = set(getattr(_store.servers.get(key), "_registered_tool_names", []) or [])
-        phantom_names = [n for n in cached_names if n not in live_names]
-        for tool_name in phantom_names:
-            _registration._deregister_mcp_tool_all_scopes(key, tool_name)
-    if phantom_names:
-        logger.info("MCP server '%s': deregistered %d phantom cached tool(s) not served live (stale schema-cache "
-                    "fingerprint %s): %s", server_name, len(phantom_names), stale_fingerprint, ", ".join(phantom_names))
 
 
 def _connect_in_background(server_name: str) -> None:
@@ -413,7 +400,6 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
                        server_name, _note_connect_failure(server_name, exc, config), _stderr_tail_note(server_name))
         return False
     _note_connect_success(server_name)
-    _settle_saved_tools(server_name, key)
     with _store.lock:
         server = _store.servers.get(key)
     return server is not None and server.session is not None
@@ -486,7 +472,6 @@ async def _discover_and_register_server(name: str, config: dict) -> list[str]:
     _adopt_server(name, server)
     registered_names = _registration._register_server_tools(name, server, config)
     server._registered_tool_names = list(registered_names)
-    _settle_saved_tools(name, key)
     logger.info("MCP server '%s' (%s): registered %d tool(s): %s", name,
                 "HTTP" if "url" in config else "stdio", len(registered_names), ", ".join(registered_names))
     return registered_names
@@ -605,7 +590,7 @@ async def _discover_all(new_servers: dict[str, dict]) -> None:
                            _stderr_tail_note(name))
             if not any(_errors._is_auth_error(node) or isinstance(node, _errors.McpCredentialsRejectedError)
                        for node in _errors._iter_exception_nodes(result)):  # those answered: the user has to act
-                with _saved_tools_lock:
+                with _registration.saved_tools_lock:
                     _register_saved_tools(name, new_servers[name])
         else:
             _note_connect_success(name)

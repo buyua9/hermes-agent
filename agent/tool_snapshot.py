@@ -651,7 +651,8 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
     flipped stays out (``_pin_restore_held``), and in any process so does one the Desktop adds by joining
     (``joined_surface_names``)."""
     pinned, same_code, pinned_defs = _pinned_tool_defs(saved, {_def_name(t): t for t in _agent_tool_defs(agent)})
-    if not pinned and not (same_code and _desktop_joined(agent)):  # a chat pinned with no tools keeps none there
+    saved_left_out = set(saved.get("mcp_left_out") or ()) if isinstance(saved, dict) else set()
+    if not pinned and not saved_left_out and not (same_code and _desktop_joined(agent)):  # a chat pinned with no tools keeps none there
         return False
     from tools.registry import registry
     fresh_defs = _agent_tool_defs(agent)
@@ -672,7 +673,6 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
     pinned_here, held = _pin_restore_held(agent, registered_names)
     if same_code:
         held |= joined_surface_names(agent)
-    saved_left_out = set(saved.get("mcp_left_out") or ()) if isinstance(saved, dict) else set()
     left_out = saved_left_out | set(getattr(agent, "_mcp_left_out", None) or ())
     if left_out:
         agent._mcp_left_out = frozenset(left_out)

@@ -1502,6 +1502,24 @@ def _write_schema_cache(name: str, server: "MCPServerTask", config: dict, should
         logger.debug("MCP schema cache write failed for '%s': %s", name, exc)
 
 
+saved_tools_lock = threading.RLock()  # taken before ``_store.lock``: a stand-in never lands on a live registration
+
+
+def _settle_saved_tools(server_name: str, key, live_names: Iterable[str]) -> None:
+    """*key* is connected and *live_names* are registered: drop what stood in for them, and the tools it no longer serves."""
+    with saved_tools_lock:
+        with _store.lock:
+            _store.lazy_configs.pop(key, None)
+            stale_fingerprint = _store.lazy_fingerprints.pop(key, None)
+            cached_names = _store.lazy_tool_names.pop(key, None) or []
+        phantom_names = [n for n in cached_names if n not in set(live_names)]
+        for tool_name in phantom_names:
+            _deregister_mcp_tool_all_scopes(key, tool_name)
+    if phantom_names:
+        logger.info("MCP server '%s': deregistered %d phantom cached tool(s) not served live (stale schema-cache "
+                    "fingerprint %s): %s", server_name, len(phantom_names), stale_fingerprint, ", ".join(phantom_names))
+
+
 def _register_server_tools(name: str, server: "MCPServerTask", config: dict) -> list[str]:
     """Register a connected server's tools plus utilities (initial discovery and list_changed
     refresh); returns the names. Toolset aliases derive from the live registry, not
@@ -1528,6 +1546,7 @@ def _register_server_tools(name: str, server: "MCPServerTask", config: dict) -> 
         execution_timeout=config.get("timeout"))
     if registered and not (_models._server_registry_scope(key) or '').startswith('editor-session:'):
         _write_schema_cache(name, server, config, should_register)
+    _settle_saved_tools(name, key, registered)
     return registered
 
 
