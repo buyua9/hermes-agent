@@ -135,6 +135,10 @@ def _acquire_call_server(server_name: str, tool_timeout: float):
             retry=current.retry,
         )
     server = _discovery._get_connected_server_for_call(server_name)
+    if (server is None or server.session is None) and _discovery.has_saved_tools_only(server_name):
+        _models._bump_server_error(server_name)
+        return None, tool_error((server and _discovery._parked_tool_refusal(server_name, server))
+                                or UNREACHABLE_MSG.format(s=server_name))
     if server and (server.session or _session_back_shortly(server_name, server, tool_timeout)):
         return server, None
     _models._bump_server_error(server_name)
@@ -812,6 +816,10 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             server, error = _acquire_call_server(server_name, tool_timeout)
         elif (down := _lookup_reconnectable_server(server_name)) is not None:
             wake_while_refused(down)
+        else:
+            from tools.mcp import manager as _discovery  # health: allow PLC0415 -- avoid handlers<->manager cycle
+            if _discovery.has_saved_tools_only(server_name):
+                _discovery._connect_in_background(server_name)
         if server is None:
             for charge in booked:
                 charge.refund()
@@ -904,7 +912,8 @@ def _make_utility_handler(op: str, log_label: str, rpc, render, required: Option
             from tools.mcp import manager as _discovery  # health: allow PLC0415 -- avoid handlers<->manager cycle
             server = _discovery._get_connected_server_for_call(server_name)
             if not server or not server.session:
-                return tool_error(f"MCP server '{server_name}' is not connected")
+                return tool_error(UNREACHABLE_MSG.format(s=server_name) if _discovery.has_saved_tools_only(server_name)
+                                  else f"MCP server '{server_name}' is not connected")
             if required and not args.get(required):
                 return tool_error(f"Missing required parameter '{required}'")
 
@@ -1239,21 +1248,27 @@ def _detach_lapsed_adoption(key, scope: Optional[str], admitted: str | None) -> 
     return current
 
 
+def _utility_enabled(handler_key: str, config: dict) -> bool:
+    """Whether *config* wants this utility tool: ``tools.resources``/``tools.prompts`` (default on), events opt-in."""
+    family = _UTILITY_CAPABILITY_ATTRS[handler_key]
+    if family == "events":
+        return _events.events_enabled(config)
+    return _parse_boolish((config.get("tools") or {}).get(family), default=True)
+
+
 def _select_utility_schemas(server_name: str, server: "MCPServerTask", config: dict) -> list[dict]:
     """Utility schemas allowed by config (``tools.resources``/``tools.prompts``) and advertised
     capabilities. ``initialize_result.capabilities`` is the truth (sub-object non-None iff the
     family is served); without it fall back to the legacy session-method check, which never
     filters anything since ClientSession defines all four methods."""
-    tools_filter = config.get("tools") or {}
-    enabled = {f: _parse_boolish(tools_filter.get(f), default=True) for f in ("resources", "prompts")}
     advertised = getattr(getattr(server, "initialize_result", None), "capabilities", None)
 
     def _skip_reason(handler_key: str) -> Optional[str]:
         family = _UTILITY_CAPABILITY_ATTRS[handler_key]
-        if family == "events":  # opt-in: the SDK drops the server's ``events`` capability
-            return None if _events.events_enabled(config) else "events not enabled"
-        if not enabled[family]:
-            return f"{family} disabled"
+        if not _utility_enabled(handler_key, config):
+            return f"{family} not enabled"
+        if family == "events":  # the SDK drops the server's ``events`` capability
+            return None
         if advertised is not None:
             if getattr(advertised, family, None) is None:
                 return f"server does not advertise '{family}' capability"
@@ -1869,7 +1884,9 @@ def _register_from_cache_sync(name: str, config: dict, entry: dict) -> list[str]
     cached_tools = _cached_tools(tools_from_cache_entry(entry))
     _record_tool_trust_metadata(name, config, cached_tools)
     candidates = _tool_candidates(name, cached_tools, _make_tool_filter(name, config), tool_timeout)
-    candidates += _utility_candidates(name, utility_tools_from_cache_entry(entry), tool_timeout)
+    utilities = [row for row in utility_tools_from_cache_entry(entry) if isinstance(row, dict)
+                 and row.get("handler_key") in _UTILITY_CAPABILITY_ATTRS and _utility_enabled(row["handler_key"], config)]
+    candidates += _utility_candidates(name, utilities, tool_timeout)
     registered = _register_candidates(
         name, candidates, check_fn=_make_check_fn(name), scope=_models._mcp_registry_scope, lazy=True,
         execution_timeout=config.get("timeout"))

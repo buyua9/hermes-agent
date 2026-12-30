@@ -49,6 +49,10 @@ from tools.mcp.unsent_calls import KNOWN_DOWN_WAIT_SEC, wake_while_refused
 from hermes_cli.profile_env import is_process_home
 
 logger = logging.getLogger("tools.mcp.client")
+
+_saved_tools_lock = threading.RLock()  # taken before ``_store.lock``: a stand-in never lands on a live registration
+_SAVED_RETRY_INTERVAL_SEC = 5.0
+_saved_retry_at: dict[_models.ServerKey, float] = {}
 _store = get_runtime_store()
 
 
@@ -254,6 +258,76 @@ def _resolve_server_lazy(name: str, config: dict) -> bool:
     return _parse_boolish(config.get("lazy", False), default=False)
 
 
+def _is_lazy(key) -> bool:
+    """A ``lazy: true`` server that has not started: nothing to connect until its first call. (The other entries of
+    ``lazy_configs`` stand in for a server that has not answered: :func:`offer_saved_tools`.) Under ``_lock``."""
+    config = _store.lazy_configs.get(key)
+    return config is not None and _resolve_server_lazy(_key_name(key), config)
+
+
+def has_saved_tools_only(server_name: str) -> bool:
+    """Its tools come from the last successful connection, because it has not answered in this process."""
+    with _store.lock:
+        key = _resolve_server_key(server_name)
+        return key in _store.lazy_configs and not _is_lazy(key)
+
+
+def _register_saved_tools(name: str, config: dict) -> bool:
+    """Register *name* from the tool list of its last successful connection. False when it has none saved."""
+    from tools.mcp.schema import config_fingerprint, get_cached_entry  # health: allow PLC0415 -- as the lazy path
+    entry = get_cached_entry(name, config_fingerprint(config), expired_ok=True)
+    return bool(entry and _registration._register_from_cache_sync(name, config, entry))
+
+
+def offer_saved_tools() -> list[str]:
+    """Stop waiting for the enabled servers that have not answered yet: each gets the tools of its last successful
+    connection, so an agent built now has the tool list it will have once they answer, and a call says that the
+    server is unreachable. Returns the servers with no saved tools, which such an agent starts without."""
+    without = []
+    with _models.profile_registration_scope():
+        scope = _models._mcp_registry_scope()
+        for name, config in sorted(_config._filter_suspicious_mcp_servers(_enabled_configs()).items()):
+            with _saved_tools_lock:
+                with _store.lock:
+                    key = _resolve_server_key(name, scope, current=False)
+                    answered = (key in _store.servers or key in _store.lazy_configs or key in _store.connect_errors)
+                if not answered and not _register_saved_tools(name, config):
+                    without.append(name)
+    return without
+
+
+def _settle_saved_tools(server_name: str, key) -> None:
+    """*key* is connected and its live tools are registered: drop the stand-in, and the tools it no longer serves."""
+    with _saved_tools_lock:
+        with _store.lock:
+            _store.lazy_configs.pop(key, None)
+            stale_fingerprint = _store.lazy_fingerprints.pop(key, None)
+            cached_names = _store.lazy_tool_names.pop(key, None) or []
+            live_names = set(getattr(_store.servers.get(key), "_registered_tool_names", []) or [])
+        phantom_names = [n for n in cached_names if n not in live_names]
+        for tool_name in phantom_names:
+            _registration._deregister_mcp_tool_all_scopes(key, tool_name)
+    if phantom_names:
+        logger.info("MCP server '%s': deregistered %d phantom cached tool(s) not served live (stale schema-cache "
+                    "fingerprint %s): %s", server_name, len(phantom_names), stale_fingerprint, ", ".join(phantom_names))
+
+
+def _connect_in_background(server_name: str) -> None:
+    """Try a server known only by its saved tools again, for the next call: this one does not wait. At most every
+    ``_SAVED_RETRY_INTERVAL_SEC``, but not before a rate-limited server asked for it."""
+    with _store.lock:
+        key = _resolve_server_key(server_name)
+        now = time.monotonic()
+        if key in _store.connecting or now < _saved_retry_at.get(key, 0.0):
+            return
+        _saved_retry_at[key] = now + _SAVED_RETRY_INTERVAL_SEC
+        if key not in _store.connect_retry_identity:
+            _store.connect_retry_after.pop(key, None)
+    threading.Thread(target=contextvars.copy_context().run,  # health: allow HX012 -- runs in the caller's context
+                     args=(_ensure_lazy_server_connected, server_name),
+                     name=f"mcp-reconnect-{server_name}", daemon=True).start()
+
+
 def _note_connect_failure(name: str, exc: BaseException, config: Optional[Mapping[str, Any]] = None) -> str:
     """Record a failed connect of *config* (under ``_lock``): error text for status, cooldown stamp."""
     message = _errors._format_connect_error(exc)
@@ -339,18 +413,9 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
                        server_name, _note_connect_failure(server_name, exc, config), _stderr_tail_note(server_name))
         return False
     _note_connect_success(server_name)
+    _settle_saved_tools(server_name, key)
     with _store.lock:
-        _store.lazy_configs.pop(key, None)
-        stale_fingerprint = _store.lazy_fingerprints.pop(key, None)
-        cached_names = _store.lazy_tool_names.pop(key, None) or []
         server = _store.servers.get(key)
-        live_names = set(getattr(server, "_registered_tool_names", []) or [])
-    phantom_names = [n for n in cached_names if n not in live_names]
-    if phantom_names:
-        for tool_name in phantom_names:
-            _registration._deregister_mcp_tool_all_scopes(key, tool_name)
-        logger.info("MCP server '%s': deregistered %d phantom cached tool(s) not served live (stale schema-cache "
-                    "fingerprint %s): %s", server_name, len(phantom_names), stale_fingerprint, ", ".join(phantom_names))
     return server is not None and server.session is not None
 
 
@@ -365,6 +430,13 @@ def _get_connected_server_for_call(server_name: str) -> Optional[_conn.MCPServer
         key = _resolve_server_key(server_name)
         server = _store.servers.get(key)
         is_lazy = key in _store.lazy_configs
+        saved_only = is_lazy and not _is_lazy(key)
+    if saved_only:
+        if server is None:
+            _connect_in_background(server_name)
+        elif server.session is None:
+            _loop._wake_if_disconnected(server)
+        return server
     if is_lazy and (server is None or server.session is None):
         _ensure_lazy_server_connected(server_name)
     elif server is not None and server.session is None and server._is_recycled_stdio():
@@ -414,6 +486,7 @@ async def _discover_and_register_server(name: str, config: dict) -> list[str]:
     _adopt_server(name, server)
     registered_names = _registration._register_server_tools(name, server, config)
     server._registered_tool_names = list(registered_names)
+    _settle_saved_tools(name, key)
     logger.info("MCP server '%s' (%s): registered %d tool(s): %s", name,
                 "HTTP" if "url" in config else "stdio", len(registered_names), ", ".join(registered_names))
     return registered_names
@@ -429,7 +502,7 @@ def _select_new_servers(servers: dict[str, dict]) -> dict[str, dict]:
         new_servers = {
             k: v for k, v in servers.items()
             if keys[k] not in _store.servers and keys[k] not in _store.connecting
-            and keys[k] not in _store.lazy_configs
+            and not _is_lazy(keys[k])
             and mcp_server_enabled(v) and not _connect_cooldown_active(k, v)}
         stale_cached = [_store.servers[keys[k]] for k, v in servers.items()
                         if keys[k] in _store.servers and mcp_server_enabled(v)
@@ -530,6 +603,10 @@ async def _discover_all(new_servers: dict[str, dict]) -> None:
             logger.warning("Failed to connect to MCP server '%s'%s: %s%s",
                            name, f" (command={command})" if command else "", message,
                            _stderr_tail_note(name))
+            if not any(_errors._is_auth_error(node) or isinstance(node, _errors.McpCredentialsRejectedError)
+                       for node in _errors._iter_exception_nodes(result)):  # those answered: the user has to act
+                with _saved_tools_lock:
+                    _register_saved_tools(name, new_servers[name])
         else:
             _note_connect_success(name)
 
@@ -729,7 +806,7 @@ def _unregistered(wanted: set[str], scope) -> set[str]:
     with _store.lock:
         known = {name for name in wanted
                  if (key := _resolve_server_key(name, scope, current=False)) in _store.servers
-                 or key in _store.connecting or key in _store.lazy_configs}
+                 or key in _store.connecting or _is_lazy(key)}
     return wanted - known
 
 

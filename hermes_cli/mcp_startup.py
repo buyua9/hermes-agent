@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 import threading
 import time
@@ -42,10 +43,15 @@ class BootDiscovery:
     home: Optional[Path] = None
     context: Context = field(default_factory=copy_context)
     interrupted: bool = False  # the gateway is stopping: what waited for this must not start work
+    started: float = 0.0  # when its servers began to connect
 
 
 _boot_discoveries: dict[str, BootDiscovery] = {}
 _WAIT_NOTICE_AFTER_S = 2.0
+# A chat waits this long for its servers, counted from when they began to connect, so later chats do not pay
+# again. Healthy ones take well under a second, a first package download about three. A longer
+# ``mcp_discovery_timeout`` of the user's wins.
+_ANSWER_LIMIT_S = 5.0
 # Told to end. The interrupt bit alone is not enough: a discovery pass clears it just before it connects.
 _stopped_discoveries: weakref.WeakSet[threading.Thread] = weakref.WeakSet()
 
@@ -321,6 +327,27 @@ def wait_for_mcp_discovery(timeout: float | None = None, *, single_query: bool =
     if thread is None or not thread.is_alive():
         return
     thread.join(timeout=_resolve_discovery_timeout(timeout, single_query=single_query))
+    if thread.is_alive():
+        _offer_saved_tools()
+
+
+def _offer_saved_tools() -> list[str]:
+    """``tools.mcp.manager.offer_saved_tools``, never the reason a chat cannot start."""
+    try:
+        from tools.mcp.manager import offer_saved_tools
+        return offer_saved_tools()
+    except Exception:
+        logging.getLogger(__name__).warning("Saved MCP tool lists could not be offered", exc_info=True)
+        return []
+
+
+def settle_boot_mcp_discovery(on_status: Callable[[str], None], *, unattended: bool = False) -> tuple[bool, list[str]]:
+    """``wait_for_boot_mcp_discovery``, then what the agent about to be built has to know: this profile's servers
+    that have not answered and have no saved tools. The others that have not answered get theirs here."""
+    if not wait_for_boot_mcp_discovery(on_status, unattended=unattended):
+        return False, []
+    still_running = hermes_home_key() in _boot_discoveries and asyncio._get_running_loop() is None
+    return True, _offer_saved_tools() if still_running else []
 
 
 def _current_home_thread() -> Optional[threading.Thread]:
@@ -374,6 +401,7 @@ def start_boot_mcp_discovery(home_key: str, boot: BootDiscovery) -> Optional[thr
         thread = _mcp_discovery_thread.get(home_key)
         if thread is not None:
             return thread
+        boot.started = time.monotonic()
         return _spawn_discovery(home_key, boot.run, boot.context, "gateway-mcp-discovery")
 
 
@@ -413,15 +441,16 @@ def interrupt_boot_mcp_discovery() -> None:
                 set_interrupt(True, thread.ident)
 
 
-def wait_for_boot_mcp_discovery(on_status: Callable[[str], None], stopped: Callable[[], bool] = lambda: False) -> bool:
+def wait_for_boot_mcp_discovery(on_status: Callable[[str], None], stopped: Callable[[], bool] = lambda: False,
+                                *, unattended: bool = False) -> bool:
     """Before an agent fixes its tool list: wait until this profile's own first discovery has finished,
-    ahead of any profile queued before it. False when the caller must not go on: *stopped* ended its wait
-    (not the discovery others share), or the gateway is stopping. No-op once discovery is done, and
-    outside a gateway.
+    ahead of any profile queued before it, for ``_ANSWER_LIMIT_S`` at most. False when the caller must not go
+    on: *stopped* ended its wait (not the discovery others share), or the gateway is stopping. No-op once
+    discovery is done, and outside a gateway.
 
-    No limit of its own: the pass ends by the connect limits that held up a whole start when the gateway
-    connected first, so a server that connects within them is in the first tool list. A wait someone would
-    notice names the servers through *on_status*. Never blocks an event loop.
+    *unattended* (a scheduled job) has no limit of its own: nobody watches it wait, and it has one turn for a
+    server with a slow cold start. The pass ends by the connect limits. A wait someone would notice names the
+    servers through *on_status*. Never blocks an event loop.
     """
     home_key = hermes_home_key()
     boot = _boot_discoveries.get(home_key)
@@ -431,7 +460,8 @@ def wait_for_boot_mcp_discovery(on_status: Callable[[str], None], stopped: Calla
     if thread is None:
         return not boot.interrupted
     notice_at = time.monotonic() + _WAIT_NOTICE_AFTER_S
-    while thread.is_alive():
+    give_up_at = float("inf") if unattended else boot.started + max(_ANSWER_LIMIT_S, _resolve_discovery_timeout(None))
+    while thread.is_alive() and time.monotonic() < give_up_at:
         # A background build has no agent to interrupt while discovery waits for a lock.
         if boot.interrupted or stopped():
             return False
